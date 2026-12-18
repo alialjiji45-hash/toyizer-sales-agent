@@ -1,153 +1,220 @@
+
 import os
 import time
-import threading
 import sqlite3
+import threading
 import logging
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from urllib.parse import quote_plus
 
 import requests
-from flask import Flask, jsonify, request, render_template_string
+from flask import Flask, jsonify
 
-DOMAIN = 'Toyizer.com'
+# =========================
+# TOYIZER SALES AGENT
+# =========================
+
+DOMAIN = "Toyizer.com"
 MIN_PRICE = 350
-SEARCH_INTERVAL = int(os.environ.get('SEARCH_INTERVAL_SECONDS', '21600'))
-DB_PATH = os.environ.get('DATABASE_PATH', 'toyizer.db')
-SEARCH_QUERIES = [
-    '"domain wanted" startup',
-    '"looking for a domain name" business',
-    '"need a domain name" startup',
-    '"buying domain names" brandable',
-    '"domain name wanted" company',
-]
+SEARCH_INTERVAL = 6 * 60 * 60
+
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+
+DB_PATH = os.getenv("DB_PATH", "toyizer.db")
 
 app = Flask(__name__)
-logging.basicConfig(level=os.environ.get('LOG_LEVEL', 'INFO'))
-log = logging.getLogger('toyizer')
+logging.basicConfig(level=logging.INFO)
+
 lock = threading.Lock()
-state = {'agent': 'Toyizer Sales Agent', 'domain': DOMAIN, 'minimum_price': MIN_PRICE,
-         'running': True, 'last_search': None, 'last_error': None,
-         'searches_completed': 0, 'candidates_found': 0, 'next_search_seconds': SEARCH_INTERVAL}
+last_search = None
+last_error = None
+
+QUERIES = [
+    "startups seeking brandable domain names",
+    "companies launching new brands and businesses",
+    "businesses looking for short memorable domain names",
+    "startup founders discussing domain name purchases",
+    "companies seeking a new company name"
+]
 
 
-def db():
- conn = sqlite3.connect(DB_PATH, timeout=20)
- conn.row_factory = sqlite3.Row
- conn.execute('''CREATE TABLE IF NOT EXISTS leads (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, url TEXT UNIQUE NOT NULL,
-        snippet TEXT, query TEXT, discovered_at TEXT NOT NULL, score INTEGER DEFAULT 0,
-        status TEXT DEFAULT 'candidate')''')
- conn.commit()
-    return conn
+def initialize_database():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS leads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT,
+                url TEXT UNIQUE,
+                description TEXT,
+                query TEXT,
+                discovered_at TEXT,
+                sales_message TEXT
+            )
+        """)
+        conn.commit()
 
 
-def buyer_score(title, snippet, url):
- text = f'{title} {snippet} {url}'.lower()
- positive = ['domain wanted', 'looking for a domain', 'need a domain', 'buy a domain',
-                'domain name wanted', 'seeking a domain', 'acquire a domain', 'brandable domain']
- egative = ['domain registrar', 'how to register', 'domain name generator',
-                'expired domain', 'free domain', 'domain auction results']
- score = sum(2 for term in positive if term in text)
- score -= sum(2 for term in egative if term in text)
-    return max(0, score)
+def make_sales_message(title, description):
+    return f"""
+Subject: Premium Domain Opportunity - {DOMAIN}
+
+Hello,
+
+I noticed your business and thought
+{DOMAIN} could be a valuable brand asset
+for your company.
+
+Toyizer.com is a memorable domain name
+available for acquisition.
+
+Asking price: ${MIN_PRICE} USD.
+
+If you are interested, please reply
+to discuss the opportunity.
+
+Best regards,
+Toyizer Domain Sales
+""".strip()
 
 
 def search_buyers():
-    """Fetch public Bing RSS search results; store possible buyer-intent leads for review."""
-    found = 0
-    with lock:
-        for query in SEARCH_QUERIES:
-            try:
-                response = requests.get(
-                    'https://www.bing.com/search',
-                    params={'q': query, 'format': 'rss'},
-                    headers={'User-Agent': 'Mozilla/5.0 (compatible; ToyizerResearch/1.0)'},
-                    timeout=20)
-                response.raise_for_status()
-                root = ET.fromstring(response.content)
-                for item in root.findall('.//item'):
-                    title = (item.findtext('title') or '').strip()
-                    url = (item.findtext('link') or '').strip()
-                    snippet = (item.findtext('description') or '').strip()
-                    if not title or not url or not url.startswith(('http://', 'https://')):
-                        continue
-                    score = buyer_score(title, snippet, url)
-                    if score < 2:
-                        continue
-                    conn = db()
-                    cur = conn.execute(
-                        'INSERT OR IGNORE INTO leads(title,url,snippet,query,discovered_at,score) VALUES(?,?,?,?,?,?)',
-                        (title, url, snippet, query, datetime.now(timezone.utc).isoformat(), score))
-                    found += cur.rowcount
+    global last_search, last_error
+
+    if not TAVILY_API_KEY:
+        last_error = "Missing TAVILY_API_KEY"
+        logging.error(last_error)
+        return
+
+    if not lock.acquire(blocking=False):
+        return
+
+    try:
+        logging.info("Starting Toyizer buyer research")
+
+        for query in QUERIES:
+            response = requests.post(
+                "https://api.tavily.com/search",
+                json={
+                    "api_key": TAVILY_API_KEY,
+                    "query": query,
+                    "search_depth": "basic",
+                    "topic": "general",
+                    "max_results": 5
+                },
+                timeout=30
+            )
+
+            response.raise_for_status()
+            results = response.json().get("results", [])
+
+            for result in results:
+                title = result.get("title", "")
+                url = result.get("url", "")
+                description = result.get("content", "")
+
+                if not url:
+                    continue
+
+                message = make_sales_message(
+                    title, description
+                )
+
+                with sqlite3.connect(DB_PATH) as conn:
+                    conn.execute("""
+                        INSERT OR IGNORE INTO leads
+                        (title, url, description, query,
+                         discovered_at, sales_message)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        title,
+                        url,
+                        description,
+                        query,
+                        datetime.now(timezone.utc).isoformat(),
+                        message
+                    ))
                     conn.commit()
-                    conn.close()
-            except Exception as exc:
-                log.warning('Search query failed (%s): %s', query, exc)
-        state['last_search'] = datetime.now(timezone.utc).isoformat()
-        state['last_error'] = None
-        state['searches_completed'] += 1
-        state['candidates_found'] += found
-    log.info('Research cycle complete; %s new candidate(s)', found)
-    return found
+
+            logging.info(
+                "Completed search: %s | Results: %s",
+                query, len(results)
+            )
+
+        last_search = datetime.now(
+            timezone.utc
+        ).isoformat()
+
+        last_error = None
+        logging.info("Buyer research completed")
+
+    except Exception as error:
+        last_error = str(error)
+        logging.exception("Search failed")
+
+    finally:
+        lock.release()
 
 
-def worker():
+def background_worker():
     while True:
-        try:
-            search_buyers()
-        except Exception as exc:
- state['last_error'] = str(exc)
- log.exception('Research worker failed')
- time.sleep(SEARCH_INTERVAL)
+        search_buyers()
+        logging.info("Next search in 6 hours")
+        time.sleep(SEARCH_INTERVAL)
 
 
-PAGE = '''<doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Toyizer Sales Agent</title><style>body{font:16px Arial;max-width:900px;margin:24px auto;padding:0 14px;background:#f6f7f9;color:#20242a} .card{background:white;border:1px solid #ddd;border-radius:12px;padding:16px;margin:12px 0}a{overflow-wrap:anywhere}small{color:#555}</style></head><body><h2>Toyizer.com — Buyer Research</h2><div class="card"><b>Service:</b> {{status.running}}<br><b>Minimum asking price:</b> ${{status.minimum_price}}<br><b>Last research:</b> {{status.last_search or 'Not yet'}}<br><b>Research cycles:</b> {{status.searches_completed}}<br><b>New candidates:</b> {{status.candidates_found}}<br><small>Research results are candidates only, not verified buyers. No messages are sent automatically.</small></div>{% for lead in leads %}<div class="card"><b>{{lead.title}}</b><p>{{lead.snippet}}</p><a href="{{lead.url}}" target="_blank" rel="noopener">Open source</a><br><small>Score {{lead.score}} · {{lead.discovered_at}}</small><p>Suggested next step: review the source and verify buyer intent before contacting.</p></div>{% else %}<div class="card">No candidates stored yet. The first public search runs when the service starts.</div>{% endfor %}</body></html>'''
-
-
-@app.route('/')
+@app.route("/")
 def home():
- conn = db()
- leads = conn.execute('SELECT * FROM leads ORDER BY score DESC, discovered_at DESC LIMIT 50').fetchall()
- conn.close()
-    return render_template_string(PAGE, status=state, leads=leads)
+    return jsonify({
+        "agent": "Toyizer Sales Agent",
+        "domain": DOMAIN,
+        "minimum_price_usd": MIN_PRICE,
+        "status": "running",
+        "last_search": last_search,
+        "last_error": last_error
+    })
 
 
-@app.route('/health')
+@app.route("/health")
 def health():
-    return jsonify({'status': 'online', 'last_search': state['last_search'],
-                    'searches_completed': state['searches_completed']})
+    return jsonify({
+        "status": "healthy",
+        "agent": "Toyizer Sales Agent"
+    })
 
 
-@app.route('/status')
-def status_route():
- conn = db()
- count = conn.execute('SELECT COUNT(*) FROM leads').fetchone()[0]
- conn.close()
-    return jsonify({**state, 'stored_candidates': count,
-                    'price_rule': 'All suggested asking prices must be >= $350; no offers are sent automatically.'})
+@app.route("/leads")
+def leads():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT * FROM leads
+            ORDER BY id DESC LIMIT 100
+        """).fetchall()
 
-
-@app.route('/api/leads')
-def api_leads():
- conn = db()
- rows = conn.execute('SELECT * FROM leads ORDER BY score DESC, discovered_at DESC LIMIT 100').fetchall()
- conn.close()
     return jsonify([dict(row) for row in rows])
 
 
-@app.route('/api/price-check', methods=['POST'])
-def price_check():
- data = request.get_json(silent=True) or {}
-    try:
- price = float(data.get('price', 0))
-    except (TypeError, ValueError):
-        return jsonify({'allowed': False, 'error': 'Invalid price'}), 400
-    return jsonify({'allowed': price >= MIN_PRICE, 'minimum_price': MIN_PRICE,
-                    'price': price, 'message': 'Price meets minimum.' if price >= MIN_PRICE else 'Rejected: below $350 minimum.'})
+@app.route("/run-now")
+def run_now():
+    if not ADMIN_TOKEN:
+        return jsonify({"error": "Admin token not configured"}), 503
+
+    from flask import request
+
+    if request.headers.get("X-Admin-Token") != ADMIN_TOKEN:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    threading.Thread(
+        target=search_buyers,
+        daemon=True
+    ).start()
+
+    return jsonify({"message": "Search started"}), 202
 
 
-if __name__ == '__main__':
-    db().close()
- threading.Thread(target=worker, daemon=True).start()
- app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 10000)), use_reloader=False)
+initialize_database()
+
+threading.Thread(
+    target=background_worker,
+    daemon=True
+).start()
